@@ -18,6 +18,7 @@ from ee.usage.schemas.events import UsageEvent
 from ee.usage.services.config import BillingConfig
 from ee.usage.services.emitter import emit
 from ee.usage.services.metering import check_usage
+from sockets.access_token_guard import AccessTokenGuard
 from sockets.membership import MembershipSocketGuard, user_socket_group
 from sockets.org_scope import membership_organization
 from sockets.saml_guard import SamlSocketGuard
@@ -50,6 +51,7 @@ class FalconAIConsumer(AsyncJsonWebsocketConsumer):
         self._rate_window = 60  # seconds
         self.user_group_name = None
         self._guard = SamlSocketGuard(self)
+        self._access_token_guard = AccessTokenGuard(self)
         self._membership = MembershipSocketGuard(self)
 
     async def connect(self):
@@ -397,15 +399,24 @@ class FalconAIConsumer(AsyncJsonWebsocketConsumer):
         is closed they would no longer hear about membership changes.
         """
 
-        if await self._guard.ensure_live(inbound=inbound):
-            return True
-        if self._guard.revoked:
-            await self._stop_all_agent_runs()
-        return False
+        if not await self._guard.ensure_live(inbound=inbound):
+            if self._guard.revoked:
+                await self._stop_all_agent_runs()
+            return False
+        if not await self._access_token_guard.ensure_live(inbound=inbound):
+            if self._access_token_guard.revoked:
+                await self._stop_all_agent_runs()
+            return False
+        return True
 
     async def _on_saml_revoked(self):
         """The guard refused the sign-in, possibly from its window timer with
         no frame in flight: stop every run now, as ``_ensure_live`` does."""
+
+        await self._stop_all_agent_runs()
+
+    async def _on_access_token_revoked(self):
+        """The access token guard refused the token: stop every run now."""
 
         await self._stop_all_agent_runs()
 
@@ -700,6 +711,7 @@ class FalconAIConsumer(AsyncJsonWebsocketConsumer):
 
     async def disconnect(self, close_code):
         self._guard.stop()
+        self._access_token_guard.stop()
         logger.info(
             "falcon_ai_ws_disconnected",
             user_id=str(self.user.id) if self.user else None,

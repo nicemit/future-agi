@@ -5,7 +5,7 @@ from channels.db import database_sync_to_async
 from django.contrib.auth import get_user_model
 from django.db import close_old_connections, connection
 
-from accounts.authentication import INFRASTRUCTURE_ERRORS, decode_token
+from accounts.authentication import INFRASTRUCTURE_ERRORS, decode_token, decrypt_message
 
 logger = structlog.get_logger(__name__)
 
@@ -103,25 +103,28 @@ class JWTAuthMiddleware:
             )
             return
 
-        user, auth_scope, _token = auth_result
+        user, auth_scope, token_id = auth_result
         scope["user"] = user
         scope["auth_scope"] = auth_scope
-        scope["auth_token_id"] = getattr(auth_scope, "token_id", None)
+        scope["auth_token_id"] = getattr(auth_scope, "token_id", token_id)
         return await self.inner(scope, receive, reply)
 
     @database_sync_to_async
     def get_user_from_token(self, token):
-        """Validate the token and return ``(user, auth_scope, token)``.
+        """Validate the token and return ``(user, auth_scope, token_id)``.
 
         Returns ``None`` when the credential is refused and ``_AUTH_UNAVAILABLE``
         when it could not be checked, for example while the database is down.
+        The token_id is extracted from the bearer for non-SAML tokens.
         """
         try:
             close_old_connections()
             with connection.cursor():
                 try:
+                    decrypted_token_obj = decrypt_message(token)
+                    token_id = decrypted_token_obj.get("id")
                     user, token, auth_scope = decode_token(token, transport="websocket")
-                    return user, auth_scope, token
+                    return user, auth_scope, token_id
                 except INFRASTRUCTURE_ERRORS as e:
                     logger.error(
                         "websocket_auth_unavailable",
