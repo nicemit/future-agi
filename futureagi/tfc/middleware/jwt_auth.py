@@ -9,6 +9,7 @@ from accounts.authentication import (
     INFRASTRUCTURE_ERRORS,
     bearer_is_support_session,
     decode_token,
+    decrypt_message,
 )
 from sockets.exceptions import (
     WebsocketSendAfterClose,
@@ -43,6 +44,17 @@ AUTH_PATHS = {
 # Emitted once per handshake that authenticates with ``?token=``. Carries the
 # path only, never the token.
 QUERY_TOKEN_AUTH_EVENT = "ws_query_token_auth"
+
+
+def _bearer_token_id(bearer):
+    """The access token row id an accepted bearer names, or ``None``."""
+
+    if not isinstance(bearer, str) or not bearer:
+        return None
+    try:
+        return decrypt_message(bearer).get("id")
+    except Exception:  # noqa: BLE001 - an unreadable bearer names no row
+        return None
 
 
 class JWTAuthMiddleware:
@@ -184,7 +196,13 @@ class JWTAuthMiddleware:
         support_session = await self.is_support_bearer(user, bearer)
         scope["user"] = user
         scope["auth_scope"] = auth_scope
-        scope["auth_token_id"] = getattr(auth_scope, "token_id", None)
+        # A SAML scope names its credential; any other sign-in is the access
+        # token row the bearer names, which AccessTokenGuard rechecks.
+        scope["auth_token_id"] = (
+            getattr(auth_scope, "token_id", None)
+            if auth_scope is not None
+            else _bearer_token_id(bearer)
+        )
         # Whether the bearer is a session support started for the user.
         scope["support_session"] = support_session
         return await self.inner(scope, receive, reply)
