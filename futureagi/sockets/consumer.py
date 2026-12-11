@@ -7,7 +7,10 @@ import structlog
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.db import DatabaseError
 
+from sockets.access_token_guard import AccessTokenGuard
+from sockets.exceptions import WebsocketSendAfterClose, live_update_send
 from sockets.membership import MembershipSocketGuard, user_socket_group
+from sockets.no_workspace import mark_socket, refuse_marked_socket
 from sockets.org_scope import resolve_socket_organization
 from sockets.saml_guard import SamlSocketGuard
 from sockets.targets import relay_group
@@ -33,6 +36,7 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
         self.organization_id = None
         self.user_group_name = None
         self._guard = SamlSocketGuard(self)
+        self._access_token_guard = AccessTokenGuard(self)
         self._membership = MembershipSocketGuard(self)
         self._pending_subscription_frames: list[dict] = []
         # Unsubscribe frames left unanswered because the queue was full.
@@ -63,6 +67,8 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
                     user_id=str(self.user.id) if self.user else None,
                 )
                 await self.close(code=4002)
+                return
+            if await refuse_marked_socket(self):
                 return
 
             # The per-user group lets membership changes close this socket.
@@ -103,10 +109,18 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
             return False
         if not await self._guard.ensure_live(inbound=True):
             return False
+        if not await self._access_token_guard.ensure_live(inbound=True):
+            return False
         return await self._membership.ensure_member()
 
     def _socket_closed(self) -> bool:
-        return self._guard.revoked or self._guard.closed or self._membership.closed
+        return (
+            self._guard.revoked
+            or self._guard.closed
+            or self._access_token_guard.revoked
+            or self._access_token_guard.closed
+            or self._membership.closed
+        )
 
     def _keep_subscription_frame(self, text_data) -> None:
         """Keep a subscription frame that arrived while a check was pending.
@@ -423,6 +437,7 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
     async def disconnect(self, close_code):
         self._membership.stop()
         self._guard.stop()
+        self._access_token_guard.stop()
         if self.user_group_name:
             await self.channel_layer.group_discard(
                 self.user_group_name, self.channel_name
@@ -456,6 +471,8 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
 
         if not await self._guard.ensure_live(inbound=False):
             return
+        if not await self._access_token_guard.ensure_live(inbound=False):
+            return
         if self._pending_subscription_frames:
             # A kept subscription may be for this frame's target.
             if not await self._membership.ensure_member():
@@ -476,10 +493,15 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
                 return
         else:
             return
+        token = live_update_send.set(True)
         try:
             await self.send_json(data)
-        except Exception:
+        except WebsocketSendAfterClose:
+            logger.warning("websocket_send_after_close")
+        except Exception:  # noqa: BLE001 - keep send failures local to this event
             logger.exception("websocket_send_failed")
+        finally:
+            live_update_send.reset(token)
 
     async def membership_changed(self, event):
         """Revalidate now; one of this user's memberships has changed."""
@@ -491,8 +513,10 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
         self._guard.expire()
         if not await self._membership.ensure_member(force=True):
             return
-        if self._pending_subscription_frames and await self._guard.ensure_live(
-            inbound=False
+        if (
+            self._pending_subscription_frames
+            and await self._guard.ensure_live(inbound=False)
+            and await self._access_token_guard.ensure_live(inbound=False)
         ):
             # Answering kept frames stops when a check starts; this one
             # succeeded, so answer the rest now rather than at the next frame.
@@ -506,4 +530,5 @@ class DataConsumer(AsyncJsonWebsocketConsumer):
         if org_id is None:
             return None
         self.organization_id = str(org_id)
+        await mark_socket(self.scope, self.user, org_id)
         return relay_group(org_id)
